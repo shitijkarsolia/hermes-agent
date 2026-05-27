@@ -568,3 +568,66 @@ def test_custom_providers_uses_live_models_for_multi_model_endpoint(monkeypatch)
         "gateway-model-c",
     ], "Live models must replace the static subset"
     assert gateway_prov["total_models"] == 3
+
+
+def test_custom_providers_resolves_key_env_for_live_probe(monkeypatch):
+    """Custom providers using ``key_env`` instead of inline ``api_key``
+    must still hit the live ``/models`` probe with the resolved value.
+
+    Regression: section 4 of ``list_authenticated_providers`` only read
+    ``entry.get('api_key')`` and never resolved ``key_env`` from the
+    environment. Custom endpoints declared as
+
+        custom_providers:
+          - name: kiro
+            base_url: http://localhost:8000/v1
+            key_env: KIRO_API_KEY
+
+    therefore reached ``fetch_api_models`` with an empty key, the probe
+    returned ``None``, and the Telegram/Discord ``/model`` picker rendered
+    the row with zero models. Section 3 (``providers:``) already had this
+    fallback — section 4 was the gap.
+    """
+    monkeypatch.setattr("agent.models_dev.fetch_models_dev", lambda: {})
+    monkeypatch.setattr("hermes_cli.providers.HERMES_OVERLAYS", {})
+    monkeypatch.setenv("KIRO_API_KEY", "resolved-from-env")
+
+    calls = []
+
+    def fake_fetch_api_models(api_key, base_url):
+        calls.append((api_key, base_url))
+        return ["claude-opus-4.7", "claude-sonnet-4.6", "deepseek-3.2"]
+
+    monkeypatch.setattr("hermes_cli.models.fetch_api_models", fake_fetch_api_models)
+
+    custom_providers = [
+        {
+            "name": "kiro",
+            "base_url": "http://localhost:8000/v1",
+            "key_env": "KIRO_API_KEY",
+            "api_mode": "chat_completions",
+        }
+    ]
+
+    providers = list_authenticated_providers(
+        current_provider="custom:kiro",
+        current_base_url="http://localhost:8000/v1",
+        custom_providers=custom_providers,
+        max_models=50,
+    )
+
+    kiro_prov = next(
+        (p for p in providers if p.get("api_url") == "http://localhost:8000/v1"),
+        None,
+    )
+    assert kiro_prov is not None, "Custom provider not surfaced in picker"
+    assert calls == [("resolved-from-env", "http://localhost:8000/v1")], (
+        "fetch_api_models must receive the env-resolved key, not an empty string"
+    )
+    assert kiro_prov["models"] == [
+        "claude-opus-4.7",
+        "claude-sonnet-4.6",
+        "deepseek-3.2",
+    ]
+    assert kiro_prov["total_models"] == 3
+
